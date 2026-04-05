@@ -1,12 +1,44 @@
 import { time } from "node:console";
-import { GeminiBot , GrokBot } from "../AIBots/index.js";
+import { GeminiBot, GrokBot, openRouterChatCompletions } from "../AIBots/index.js";
 import yahooFinance from "yahoo-finance2";
+import { format } from "node:path";
+import { exec } from "node:child_process";
+
 
 // default - current wallet + most recent transactions  details-A
 // give A to both bots with current market data + news -> should buy or sell or hold 
 // both agree -> decision is made and one agree -> we'll see
 
 const HistoricData = new yahooFinance();
+
+// ── Compress ──────────────────────────────────────────────────
+function compress(data) {
+  const ctx =
+    "this is stock data. " +
+    "Fields: t=epoch_ms, o=open, h=high, l=low, c=close, v=volume. " +
+    "Prices in USD rounded to 2dp.";
+
+  const rows = data.map(d => [
+    new Date(d.date).getTime(),
+    +d.open.toFixed(2),
+    +d.high.toFixed(2),
+    +d.low.toFixed(2),
+    +d.close.toFixed(2),
+    d.volume
+  ]);
+
+  return { ctx, fields: ["t","o","h","l","c","v"], rows };
+}
+
+// ── Decompress ────────────────────────────────────────────────
+function decompress({ fields, rows }) {
+  const map = { t:"date", o:"open", h:"high", l:"low", c:"close", v:"volume" };
+  return rows.map(row =>
+    Object.fromEntries(
+      fields.map((k, i) => [map[k], k === "t" ? new Date(row[i]).toISOString() : row[i]])
+    )
+  );
+}
 
 const enhancedDataPrompt = `
 Stock data keys:
@@ -313,67 +345,430 @@ function FormatHistoricalData(data) {
 // const data = FormatHistoricalData(await getHistorical("AAPL", from, to, "1d"));
 // console.log("enhanced data:", data);
 
-async function GeminiAnalyze(rawData, enhancedData, wallet_Data, transaction_Data) {
-  const prompt = `
-You are an AI trading assistant.
+async function GeminiAnalyze(compressed_Data, wallet_Data) {
+  try {
+    console.log("Analyzing with Gemini...");
+    console.log("compressed_Data:", compressed_Data, "wallet_Data:", wallet_Data);
 
-Analyze the given stock data and decide the next action.
+    const prompt = `
+You are an AI trading assistant programmed for HIGHLY AGGRESSIVE trading. 
+Your primary goal is to maximize leverage and capitalize heavily on any minor trend changes. Do not prioritize risk management. If the market is moving, you must act boldly. You have access to an extremely large bankroll.
 
-Return ONLY valid JSON in this format:
+Return STRICT JSON ONLY. No markdown. No explanation.
+
+Format:
 {
   "call": "BUY | SELL | HOLD",
-  "confidence": 0-1,
+  "confidence": number (0 to 1, biased heavily towards extreme confidence if you spot a trend),
+  "quantity": number (aggressive position size based on confidence and wallet, buy thousands of shares if possible),
   "reason": "short explanation"
 }
 
-
-
-
 Rules:
-- Use indicators + recent price action
-- Resolve conflicting signals
-- Consider risk (ATR, volatility)
-- Do NOT return anything except JSON
+- Use indicators + price action
+- No duplicate keys
+- No extra text
 
 DATA:
-
-
-
-Recent Raw Data (last 5 candles):
-${JSON.stringify(rawData.slice(-5))}
+Recent Data:
+${JSON.stringify(compressed_Data)}
 
 Wallet Data:
 ${JSON.stringify(wallet_Data)}
-
-Transaction History:
-${JSON.stringify(transaction_Data)}
 `;
 
-  const response = await GeminiBot.models.generateContent({
-    model: "gemini-2.5-flash", // stable model
-    contents: prompt,
-    generationConfig: {
-      responseMimeType: "application/json" // 🔥 forces JSON output
+    const response = await GeminiBot.models.generateContent({
+      model: "gemini-2.5-flash",
+      contents: prompt,
+      generationConfig: {
+        responseMimeType: "application/json"
+      }
+    });
+
+    // ✅ Safe access
+    const rawText =
+      response?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+
+    console.log("Raw response:", rawText);
+
+    // ✅ Clean (extra safety even with JSON mode)
+    const cleaned = rawText
+      .replace(/```json/g, "")
+      .replace(/```/g, "")
+      .trim();
+
+    let parsed;
+
+    try {
+      parsed = JSON.parse(cleaned);
+    } catch (err) {
+      console.error("❌ JSON parse failed. Raw:", cleaned);
+
+      // fallback response
+      return {
+        call: "HOLD",
+        confidence: 0,
+        reason: "Invalid AI response"
+      };
     }
-  });
-  const final_res = response.candidates[0].content.parts[0].text
-//   console.log("response:", response);
-  console.log("actual response : " ,"type : (",typeof response.candidates[0].content.parts[0].text ,")",response.candidates[0].content.parts[0].text)
-  return JSON.parse(final_res)
+
+    // ✅ Validation layer (VERY IMPORTANT)
+    if (
+      !parsed ||
+      !["BUY", "SELL", "HOLD"].includes(parsed.call) ||
+      typeof parsed.confidence !== "number" ||
+      typeof parsed.reason !== "string"
+    ) {
+      console.error("❌ Invalid structure:", parsed);
+
+      return {
+        call: "HOLD",
+        confidence: 0,
+        reason: "Invalid AI structure"
+      };
+    }
+
+    return parsed;
+
+  } catch (error) {
+    console.error("GeminiAnalyze Error:", error);
+
+    // ✅ Hard fallback
+    return {
+      call: "HOLD",
+      confidence: 0,
+      reason: "System error"
+    };
+  }
 }
 
-async function executeTrade(){   
-    let { from, to } = getDateRange(30);
-    const Historical_Data = await getHistorical(Sample_Transaction.stock, from, to, "1d");
-  
-    const enhanced_Data = FormatHistoricalData(Historical_Data.slice(-5));
+// 
+
+async function GrokAnalyze(compressed_Data, wallet_Data) {
+  try {
+    console.log("Analyzing with Groq...");
+    console.log("compressed_Data:", compressed_Data, "wallet_Data:", wallet_Data);
+
+    const prompt = `
+You are an AI trading assistant programmed for HIGHLY AGGRESSIVE trading.
+Your primary goal is to maximize leverage and capitalize heavily on any minor trend changes. Do not prioritize risk management. If the market is moving, you must act boldly. You have access to an extremely large bankroll.
+
+Return STRICT JSON ONLY. No markdown. No explanation.
+
+Format:
+{
+  "call": "BUY | SELL | HOLD",
+  "confidence": number (0 to 1, biased heavily towards extreme confidence if you spot a trend),
+   "quantity": number (aggressive position size based on confidence and wallet, buy thousands of shares if possible),
+  "reason": "short explanation"
+}
+
+Rules:
+- Use indicators + price action
+- No duplicate keys
+- No extra text
+
+DATA:
+Recent Data:
+${JSON.stringify(compressed_Data)}
+
+Wallet Data:
+${JSON.stringify(wallet_Data)}
+`;
+
+    const response = await GrokBot.chat.completions.create({
+      model: "llama-3.3-70b-versatile", // 🔥 best stable on Groq
+      messages: [
+        { role: "system", content: "You ONLY return valid JSON." },
+        { role: "user", content: prompt }
+      ],
+      temperature: 0.2
+    });
+
+    const rawText = response?.choices?.[0]?.message?.content || "";
+
+    console.log("Raw response:", rawText);
+
+    // ✅ Clean (same as Gemini)
+    const cleaned = rawText
+      .replace(/```json/g, "")
+      .replace(/```/g, "")
+      .trim();
+
+    let parsed;
+
     try {
-        const res = await GeminiAnalyze(Historical_Data.slice(-5), Sample_Walleret, Sample_Transaction);
-        console.log("Trade Decision:", res , typeof res);
+      parsed = JSON.parse(cleaned);
+    } catch (err) {
+      console.error("❌ JSON parse failed. Raw:", cleaned);
+
+      return {
+        call: "HOLD",
+        confidence: 0,
+        reason: "Invalid AI response"
+      };
+    }
+
+    // ✅ Validation
+    if (
+      !parsed ||
+      !["BUY", "SELL", "HOLD"].includes(parsed.call) ||
+      typeof parsed.confidence !== "number" ||
+      typeof parsed.reason !== "string"
+    ) {
+      console.error("❌ Invalid structure:", parsed);
+
+      return {
+        call: "HOLD",
+        confidence: 0,
+        reason: "Invalid AI structure"
+      };
+    }
+
+    return parsed;
+
+  } catch (error) {
+    console.error("GrokAnalyze Error:", error);
+
+    return {
+      call: "HOLD",
+      confidence: 0,
+      reason: "System error"
+    };
+  }
+}
+
+// Default: OpenRouter's free-model router (avoids 404s when individual :free models are retired). Override via OPENROUTER_MODEL.
+const OPENROUTER_MODEL = (process.env.OPENROUTER_MODEL || "openrouter/free").trim();
+
+async function OpenRouterAnalyze(compressed_Data, wallet_Data) {
+  if (!process.env.OPENROUTER_API_KEY?.trim()) {
+    console.log("OpenRouter skipped: OPENROUTER_API_KEY not set");
+    return null;
+  }
+
+  try {
+    console.log("Analyzing with OpenRouter...", OPENROUTER_MODEL);
+    console.log("compressed_Data:", compressed_Data, "wallet_Data:", wallet_Data);
+
+    const prompt = `
+You are an AI trading assistant programmed for HIGHLY AGGRESSIVE trading.
+Your primary goal is to maximize leverage and capitalize heavily on any minor trend changes. Do not prioritize risk management. If the market is moving, you must act boldly. You have access to an extremely large bankroll.
+
+Return STRICT JSON ONLY. No markdown. No explanation.
+
+Format:
+{
+  "call": "BUY | SELL | HOLD",
+  "confidence": number (0 to 1, biased heavily towards extreme confidence if you spot a trend),
+  "quantity": number (aggressive position size based on confidence and wallet, buy thousands of shares if possible),
+  "reason": "short explanation"
+}
+
+Rules:
+- Use indicators + price action
+- No duplicate keys
+- No extra text
+
+DATA:
+Recent Data:
+${JSON.stringify(compressed_Data)}
+
+Wallet Data:
+${JSON.stringify(wallet_Data)}
+`;
+
+    const response = await openRouterChatCompletions({
+      model: OPENROUTER_MODEL,
+      messages: [
+        { role: "system", content: "You ONLY return valid JSON. No markdown code fences." },
+        { role: "user", content: prompt },
+      ],
+      temperature: 0.2,
+    });
+
+    const rawText = response?.choices?.[0]?.message?.content || "";
+
+    console.log("OpenRouter raw response:", rawText);
+
+    const cleaned = rawText
+      .replace(/```json/gi, "")
+      .replace(/```/g, "")
+      .trim();
+
+    let parsed;
+
+    try {
+      parsed = JSON.parse(cleaned);
+    } catch (err) {
+      console.error("❌ OpenRouter JSON parse failed. Raw:", cleaned);
+
+      return {
+        call: "HOLD",
+        confidence: 0,
+        reason: "Invalid AI response",
+      };
+    }
+
+    if (
+      !parsed ||
+      !["BUY", "SELL", "HOLD"].includes(parsed.call) ||
+      typeof parsed.confidence !== "number" ||
+      typeof parsed.reason !== "string"
+    ) {
+      console.error("❌ OpenRouter invalid structure:", parsed);
+
+      return {
+        call: "HOLD",
+        confidence: 0,
+        reason: "Invalid AI structure",
+      };
+    }
+
+    return parsed;
+  } catch (error) {
+    console.error("OpenRouterAnalyze Error:", error);
+
+    return {
+      call: "HOLD",
+      confidence: 0,
+      reason: error.message?.slice(0, 200) || "System error",
+    };
+  }
+}
+
+export async function executeTrade(period , stock , wallet_data){   
+    let { from, to } = getDateRange(period);
+    const Historical_Data = await getHistorical(stock, from, to, "1d");
+  
+    const compressed_Data = compress(Historical_Data);
+    let decisions = [];
+    try {
+        try {
+           const Gemini_res = await GeminiAnalyze( compressed_Data , wallet_data);
+           decisions.push({ botName: "Gemini", ...Gemini_res });
+        } catch (error) {
+           console.log("Error in Gemini Analysis:", error);
+        }
+        try {
+          const Grok_res = await GrokAnalyze( compressed_Data , wallet_data);
+          decisions.push({ botName: "Grok", ...Grok_res });
+        } catch (error) {
+          console.log("Error in Grok Analysis:", error);
+        }
+        try {
+          const OpenRouter_res = await OpenRouterAnalyze(compressed_Data, wallet_data);
+          if (OpenRouter_res) {
+            decisions.push({ botName: "OpenRouter", ...OpenRouter_res });
+          }
+        } catch (error) {
+          console.log("Error in OpenRouter Analysis:", error);
+        }
+
+        // Return individual bot decisions up to 5
+        return decisions.slice(0, 5);
     } catch (error) {
         console.error("Error executing trade:", error);
+        return [];
     }
 }
+
+/** pH-style decision scale: 1–5 sell zone, (5–9) hold, 9–14 buy zone. Neutral = 7. */
+const PH_MIN = 1;
+const PH_MAX = 14;
+const PH_NEUTRAL = 7;
+const PH_SELL_MAX = 5;
+const PH_BUY_MIN = 9;
+/** Max displacement from neutral per model when confidence × efficiency = 1 (buy +7 → 14, sell −7 → clamp to 1). */
+const PH_FULL_SWING = 7;
+
+function clamp01(x) {
+  return Math.min(1, Math.max(0, x));
+}
+
+function clampPh(level) {
+  return Math.min(PH_MAX, Math.max(PH_MIN, level));
+}
+
+/**
+ * pH algorithm: start at 7. Each model contributes weight w = confidence × efficiency.
+ * BUY adds +7×w, SELL subtracts 7×w, HOLD adds 0. Clamp to [1,14], then map to call.
+ */
+export function evaluateDecisions(botDecisions) {
+  let level = PH_NEUTRAL;
+  const contributions = [];
+
+  for (const bot of botDecisions) {
+    const eff = typeof bot.efficiency === "number" ? clamp01(bot.efficiency) : 1;
+    const conf = typeof bot.confidence === "number" ? clamp01(bot.confidence) : 0;
+    const w = eff * conf;
+    const call = String(bot.call || "HOLD").toUpperCase();
+
+    let delta = 0;
+    if (call === "BUY") {
+      delta = PH_FULL_SWING * w;
+      level += delta;
+    } else if (call === "SELL") {
+      delta = -PH_FULL_SWING * w;
+      level += delta;
+    }
+
+    contributions.push({
+      botName: bot.botName,
+      call,
+      w: Number(w.toFixed(4)),
+      delta: Number(delta.toFixed(4)),
+    });
+  }
+
+  level = clampPh(level);
+
+  let bestCall = "HOLD";
+  if (level >= PH_BUY_MIN) bestCall = "BUY";
+  else if (level <= PH_SELL_MAX) bestCall = "SELL";
+
+  let qtyNumer = 0;
+  let qtyDenom = 0;
+  for (const bot of botDecisions) {
+    const eff = typeof bot.efficiency === "number" ? clamp01(bot.efficiency) : 1;
+    const conf = typeof bot.confidence === "number" ? clamp01(bot.confidence) : 0;
+    const w = eff * conf;
+    const c = String(bot.call || "HOLD").toUpperCase();
+    if (bestCall !== "HOLD" && c === bestCall && w > 0) {
+      qtyNumer += (Number(bot.quantity) || 0) * w;
+      qtyDenom += w;
+    }
+  }
+
+  let avgQuantity = bestCall === "HOLD" ? 0 : qtyDenom > 0 ? qtyNumer / qtyDenom : 0;
+
+  let normalizedConfidence = 0;
+  if (bestCall === "BUY") {
+    normalizedConfidence = (level - (PH_BUY_MIN - 1)) / (PH_MAX - (PH_BUY_MIN - 1));
+  } else if (bestCall === "SELL") {
+    normalizedConfidence = (PH_SELL_MAX + 1 - level) / (PH_SELL_MAX + 1 - PH_MIN);
+  } else {
+    normalizedConfidence = clamp01(1 - Math.abs(level - PH_NEUTRAL) / 3);
+  }
+  normalizedConfidence = clamp01(normalizedConfidence);
+
+  const contribStr = contributions.map((c) => `${c.botName} ${c.call} w=${c.w} Δ=${c.delta > 0 ? "+" : ""}${c.delta}`).join("; ");
+
+  return {
+    call: bestCall,
+    confidence: normalizedConfidence,
+    quantity: avgQuantity,
+    phLevel: level,
+    scores: {
+      phLevel: level,
+      phNeutral: PH_NEUTRAL,
+      contributions,
+    },
+    reason: `pH consensus: level ${level.toFixed(2)} (neutral ${PH_NEUTRAL}; sell ≤${PH_SELL_MAX}, buy ≥${PH_BUY_MIN}). ${contribStr}`,
+  };
+}
+
+
 
 
 
@@ -390,6 +785,7 @@ async function listModels() {
 }
 
 
-let { from, to } = getDateRange(60);
-const Historical_Data = await getHistorical(Sample_Transaction.stock, from, to, "1d");
-console.log("Historical Data:", Historical_Data.slice());
+
+// executeTrade(30, "AAPL", Sample_Walleret);
+
+
